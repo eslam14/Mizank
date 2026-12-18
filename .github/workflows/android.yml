@@ -1,0 +1,42 @@
+name: Build Android APK
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - name: Install
+        run: npm install
+      - name: Add Android
+        run: npx cap add android
+      - name: Patch (camera + print bridge)
+        run: python3 scripts/patch-android.py
+      - name: Icons
+        run: |
+          npm install --no-save @capacitor/assets
+          npx capacitor-assets generate --android || echo "icons skipped"
+      - name: Sync
+        run: npx cap sync android
+      - name: Build APK
+        working-directory: android
+        run: ./gradlew assembleDebug --no-daemon
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cp android/app/build/outputs/apk/debug/app-debug.apk Mizanik.apk
+          gh release delete latest -y --cleanup-tag || true
+          gh release create latest Mizanik.apk --title "Mizanik Android" --notes "آخر نسخة من تطبيق ميزانك للأندرويد. نزّل Mizanik.apk وثبّته."
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Mizanik-apk
+          path: Mizanik.apk

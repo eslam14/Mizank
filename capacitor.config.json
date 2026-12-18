@@ -1,0 +1,11 @@
+{
+  "appId": "com.mizanik.app",
+  "appName": "ميزانك",
+  "webDir": "www",
+  "server": {
+    "url": "https://mizank.it-plus.site",
+    "androidScheme": "https",
+    "cleartext": false
+  },
+  "android": { "allowMixedContent": false }
+}

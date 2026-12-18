@@ -1,0 +1,11 @@
+{
+  "name": "mizanik-android",
+  "version": "1.0.0",
+  "private": true,
+  "description": "ميزانك — تطبيق أندرويد (Capacitor) يفتح الموقع",
+  "dependencies": {
+    "@capacitor/android": "^6.1.2",
+    "@capacitor/cli": "^6.1.2",
+    "@capacitor/core": "^6.1.2"
+  }
+}
