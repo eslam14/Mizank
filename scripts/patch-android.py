@@ -31,7 +31,7 @@ public class MainActivity extends BridgeActivity {
     }
 }
 ''' % pkg)
-open(os.path.join(d,'PrintBridge.java'),'w',encoding='utf-8').write('''package %s;
+open(os.path.join(d,'PrintBridge.java'),'w',encoding='utf-8').write(('''package %s;
 
 import android.Manifest;
 import android.app.Activity;
@@ -59,6 +59,23 @@ public class PrintBridge {
     private final Activity activity;
     private final WebView webView;
     public PrintBridge(Activity a, WebView w) { activity = a; webView = w; }
+
+    @JavascriptInterface
+    public String appVersion() { return "__BUILD__"; }
+
+    @JavascriptInterface
+    public void openUrl(final String url) {
+        activity.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    android.content.Intent i = new android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url));
+                    i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                    activity.startActivity(i);
+                } catch (Exception ignore) {}
+            }
+        });
+    }
 
     @JavascriptInterface
     public void print() {
@@ -177,5 +194,5 @@ public class PrintBridge {
         }
     }
 }
-''' % pkg)
+''' % pkg).replace('__BUILD__', os.environ.get('GITHUB_RUN_NUMBER','0')))
 print('patched',main,pkg)
