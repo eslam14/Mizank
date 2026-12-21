@@ -135,7 +135,6 @@ public class PrintBridge {
                     BluetoothAdapter ad = BluetoothAdapter.getDefaultAdapter();
                     if (ad == null || !ad.isEnabled()) throw new Exception("شغّل البلوتوث الأول");
                     BluetoothDevice dev = ad.getRemoteDevice(address);
-                    ad.cancelDiscovery();
                     sock = dev.createRfcommSocketToServiceRecord(UUID.fromString("00001101-0000-1000-8000-00805F9B34FB"));
                     sock.connect();
                     OutputStream os = sock.getOutputStream();
