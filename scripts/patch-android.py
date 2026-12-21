@@ -122,9 +122,29 @@ public class PrintBridge {
         }
     }
 
-    /** طباعة صور PNG (Base64) على طابعة حرارية ESC/POS عبر البلوتوث */
+    private BluetoothSocket openSock(BluetoothDevice dev) throws Exception {
+        UUID spp = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB");
+        Exception last = null;
+        for (int k = 0; k < 3; k++) {
+            BluetoothSocket s = null;
+            try {
+                if (k == 0) s = dev.createRfcommSocketToServiceRecord(spp);
+                else if (k == 1) s = dev.createInsecureRfcommSocketToServiceRecord(spp);
+                else s = (BluetoothSocket) dev.getClass().getMethod("createRfcommSocket", new Class[]{int.class}).invoke(dev, 1);
+                s.connect();
+                return s;
+            } catch (Exception e) {
+                last = e;
+                try { if (s != null) s.close(); } catch (Exception ignore) {}
+                Thread.sleep(300);
+            }
+        }
+        throw new Exception("تعذر الاتصال بالطابعة: " + (last == null ? "" : String.valueOf(last.getMessage())));
+    }
+
+    /** طباعة نص بسيط (اختبار الاتصال) */
     @JavascriptInterface
-    public void btPrint(final String address, final String imgsJson, final int dots) {
+    public void btText(final String address) {
         new Thread(new Runnable() {
             @Override
             public void run() {
@@ -134,12 +154,54 @@ public class PrintBridge {
                     if (!hasBtPerm()) throw new Exception("صلاحية البلوتوث مش مفعّلة");
                     BluetoothAdapter ad = BluetoothAdapter.getDefaultAdapter();
                     if (ad == null || !ad.isEnabled()) throw new Exception("شغّل البلوتوث الأول");
-                    BluetoothDevice dev = ad.getRemoteDevice(address);
-                    sock = dev.createRfcommSocketToServiceRecord(UUID.fromString("00001101-0000-1000-8000-00805F9B34FB"));
-                    sock.connect();
+                    sock = openSock(ad.getRemoteDevice(address));
                     OutputStream os = sock.getOutputStream();
                     os.write(new byte[]{0x1B, 0x40});
+                    Thread.sleep(150);
+                    os.write("\\r\\nMIZANIK - TEST OK\\r\\n--------------------------------\\r\\nBluetooth text print works\\r\\n\\r\\n\\r\\n\\r\\n".getBytes("US-ASCII"));
+                    os.write(new byte[]{0x1D, 0x56, 0x42, 0x00});
+                    os.flush();
+                    Thread.sleep(2000);
+                } catch (Exception e) {
+                    err = e.getMessage() == null ? e.toString() : e.getMessage();
+                } finally {
+                    try { if (sock != null) sock.close(); } catch (Exception ignore) {}
+                }
+                done(err);
+            }
+        }).start();
+    }
+
+    private void done(final String fe) {
+        activity.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                webView.evaluateJavascript("window.__btDone&&window.__btDone(" + (fe == null) + "," + JSONObject.quote(fe == null ? "" : fe) + ")", null);
+            }
+        });
+    }
+
+    @JavascriptInterface
+    public void btPrint(String address, String imgsJson, int dots) { btPrint2(address, imgsJson, dots, "escpos"); }
+
+    /** طباعة صور PNG (Base64) — mode: escpos | escstar | cpcl | tspl */
+    @JavascriptInterface
+    public void btPrint2(final String address, final String imgsJson, final int dots, final String mode) {
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                String err = null;
+                BluetoothSocket sock = null;
+                try {
+                    if (!hasBtPerm()) throw new Exception("صلاحية البلوتوث مش مفعّلة");
+                    BluetoothAdapter ad = BluetoothAdapter.getDefaultAdapter();
+                    if (ad == null || !ad.isEnabled()) throw new Exception("شغّل البلوتوث الأول");
+                    sock = openSock(ad.getRemoteDevice(address));
+                    OutputStream os = sock.getOutputStream();
+                    boolean esc = !("cpcl".equals(mode) || "tspl".equals(mode));
+                    if (esc) { os.write(new byte[]{0x1B, 0x40}); Thread.sleep(150); }
                     JSONArray arr = new JSONArray(imgsJson);
+                    long total = 0;
                     for (int i = 0; i < arr.length(); i++) {
                         byte[] png = Base64.decode(arr.getString(i), Base64.DEFAULT);
                         Bitmap bmp = BitmapFactory.decodeByteArray(png, 0, png.length);
@@ -148,49 +210,113 @@ public class PrintBridge {
                             int h = Math.max(1, Math.round(bmp.getHeight() * (dots / (float) bmp.getWidth())));
                             bmp = Bitmap.createScaledBitmap(bmp, dots, h, true);
                         }
-                        raster(os, bmp);
-                        os.write(new byte[]{0x1B, 0x64, 4});
-                        os.write(new byte[]{0x1D, 0x56, 0x42, 0x00});
+                        total += (long) ((bmp.getWidth() + 7) / 8) * bmp.getHeight();
+                        if ("escstar".equals(mode)) rasterStar(os, bmp);
+                        else if ("cpcl".equals(mode)) rasterCpcl(os, bmp);
+                        else if ("tspl".equals(mode)) rasterTspl(os, bmp);
+                        else raster(os, bmp);
+                        if (esc) {
+                            os.write(new byte[]{0x1B, 0x64, 4});
+                            os.write(new byte[]{0x1D, 0x56, 0x42, 0x00});
+                        }
                         os.flush();
+                        Thread.sleep(300);
                     }
-                    Thread.sleep(700);
+                    Thread.sleep(Math.max(2000, total / 3));
                 } catch (Exception e) {
                     err = e.getMessage() == null ? e.toString() : e.getMessage();
                 } finally {
                     try { if (sock != null) sock.close(); } catch (Exception ignore) {}
                 }
-                final String fe = err;
-                activity.runOnUiThread(new Runnable() {
-                    @Override
-                    public void run() {
-                        webView.evaluateJavascript("window.__btDone&&window.__btDone(" + (fe == null) + "," + JSONObject.quote(fe == null ? "" : fe) + ")", null);
-                    }
-                });
+                done(err);
             }
         }).start();
     }
 
+    private byte[] bits(Bitmap bmp, int y0, int rows, boolean invert) {
+        int w = bmp.getWidth(), wb = (w + 7) / 8;
+        int[] px = new int[w];
+        byte[] data = new byte[wb * rows];
+        for (int r = 0; r < rows; r++) {
+            bmp.getPixels(px, 0, w, 0, y0 + r, w, 1);
+            for (int x = 0; x < w; x++) {
+                int c = px[x];
+                int a = (c >>> 24) & 0xFF;
+                int lum = (((c >> 16) & 0xFF) * 30 + ((c >> 8) & 0xFF) * 59 + (c & 0xFF) * 11) / 100;
+                if (a > 0 && lum < 165) data[r * wb + (x >> 3)] |= (byte) (0x80 >> (x & 7));
+            }
+        }
+        if (invert) for (int i = 0; i < data.length; i++) data[i] = (byte) ~data[i];
+        return data;
+    }
+
+    /** ESC/POS الحديث: GS v 0 */
     private void raster(OutputStream os, Bitmap bmp) throws Exception {
         int w = bmp.getWidth(), h = bmp.getHeight(), wb = (w + 7) / 8;
-        int[] px = new int[w];
-        int chunk = 128;
+        int chunk = 64;
         for (int y0 = 0; y0 < h; y0 += chunk) {
             int rows = Math.min(chunk, h - y0);
-            byte[] data = new byte[wb * rows];
-            for (int r = 0; r < rows; r++) {
-                bmp.getPixels(px, 0, w, 0, y0 + r, w, 1);
+            os.write(new byte[]{0x1D, 0x76, 0x30, 0x00, (byte) (wb & 0xFF), (byte) (wb >> 8), (byte) (rows & 0xFF), (byte) (rows >> 8)});
+            os.write(bits(bmp, y0, rows, false));
+            os.flush();
+            Thread.sleep(60);
+        }
+    }
+
+    /** ESC/POS القديم: ESC * 33 (24 نقطة) — للطابعات اللي مش بتفهم GS v 0 */
+    private void rasterStar(OutputStream os, Bitmap bmp) throws Exception {
+        int w = bmp.getWidth(), h = bmp.getHeight();
+        int[] px = new int[w];
+        os.write(new byte[]{0x1B, 0x33, 24});
+        for (int y0 = 0; y0 < h; y0 += 24) {
+            byte[] col = new byte[w * 3];
+            for (int r = 0; r < 24; r++) {
+                int y = y0 + r;
+                if (y >= h) break;
+                bmp.getPixels(px, 0, w, 0, y, w, 1);
                 for (int x = 0; x < w; x++) {
                     int c = px[x];
                     int a = (c >>> 24) & 0xFF;
                     int lum = (((c >> 16) & 0xFF) * 30 + ((c >> 8) & 0xFF) * 59 + (c & 0xFF) * 11) / 100;
-                    if (a > 0 && lum < 165) data[r * wb + (x >> 3)] |= (byte) (0x80 >> (x & 7));
+                    if (a > 0 && lum < 165) col[x * 3 + (r >> 3)] |= (byte) (0x80 >> (r & 7));
                 }
             }
-            os.write(new byte[]{0x1D, 0x76, 0x30, 0x00, (byte) (wb & 0xFF), (byte) (wb >> 8), (byte) (rows & 0xFF), (byte) (rows >> 8)});
-            os.write(data);
+            os.write(new byte[]{0x1B, 0x2A, 33, (byte) (w & 0xFF), (byte) (w >> 8)});
+            os.write(col);
+            os.write(0x0A);
             os.flush();
-            Thread.sleep(40);
+            Thread.sleep(60);
         }
+        os.write(new byte[]{0x1B, 0x32});
+    }
+
+    /** CPCL (طابعات الشحن/الجيب زي Zebra وبعض الصيني) */
+    private void rasterCpcl(OutputStream os, Bitmap bmp) throws Exception {
+        int w = bmp.getWidth(), h = bmp.getHeight(), wb = (w + 7) / 8;
+        os.write(("! 0 200 200 " + (h + 40) + " 1\\r\\nPAGE-WIDTH " + w + "\\r\\nCG " + wb + " " + h + " 0 0 ").getBytes("US-ASCII"));
+        int chunk = 64;
+        for (int y0 = 0; y0 < h; y0 += chunk) {
+            int rows = Math.min(chunk, h - y0);
+            os.write(bits(bmp, y0, rows, false));
+            os.flush();
+            Thread.sleep(60);
+        }
+        os.write("\\r\\nFORM\\r\\nPRINT\\r\\n".getBytes("US-ASCII"));
+    }
+
+    /** TSPL (طابعات الليبل والباركود زي TSC/Xprinter/Gprinter) */
+    private void rasterTspl(OutputStream os, Bitmap bmp) throws Exception {
+        int w = bmp.getWidth(), h = bmp.getHeight(), wb = (w + 7) / 8;
+        int wmm = Math.round(w / 8f), hmm = Math.round(h / 8f) + 2;
+        os.write(("SIZE " + wmm + " mm," + hmm + " mm\\r\\nGAP 0 mm,0 mm\\r\\nDIRECTION 0\\r\\nCLS\\r\\nBITMAP 0,0," + wb + "," + h + ",0,").getBytes("US-ASCII"));
+        int chunk = 64;
+        for (int y0 = 0; y0 < h; y0 += chunk) {
+            int rows = Math.min(chunk, h - y0);
+            os.write(bits(bmp, y0, rows, true));
+            os.flush();
+            Thread.sleep(60);
+        }
+        os.write("\\r\\nPRINT 1,1\\r\\n".getBytes("US-ASCII"));
     }
 }
 ''' % pkg).replace('__BUILD__', os.environ.get('GITHUB_RUN_NUMBER','0')))
