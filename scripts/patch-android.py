@@ -2,9 +2,11 @@
 import re,glob,os
 man='android/app/src/main/AndroidManifest.xml'
 s=open(man,encoding='utf-8').read()
-for perm in ['android.permission.CAMERA','android.permission.INTERNET','android.permission.ACCESS_NETWORK_STATE']:
+for perm in ['android.permission.CAMERA','android.permission.INTERNET','android.permission.ACCESS_NETWORK_STATE','android.permission.BLUETOOTH_CONNECT']:
     if perm not in s:
         s=s.replace('<application','<uses-permission android:name="%s" />\n    <application'%perm,1)
+if 'android.permission.BLUETOOTH"' not in s:
+    s=s.replace('<application','<uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />\n    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />\n    <application',1)
 if 'android.hardware.camera' not in s:
     s=s.replace('<application','<uses-feature android:name="android.hardware.camera" android:required="false" />\n    <application',1)
 open(man,'w',encoding='utf-8').write(s)
@@ -31,13 +33,27 @@ public class MainActivity extends BridgeActivity {
 ''' % pkg)
 open(os.path.join(d,'PrintBridge.java'),'w',encoding='utf-8').write('''package %s;
 
+import android.Manifest;
 import android.app.Activity;
+import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothDevice;
+import android.bluetooth.BluetoothSocket;
 import android.content.Context;
+import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.os.Build;
 import android.print.PrintAttributes;
 import android.print.PrintDocumentAdapter;
 import android.print.PrintManager;
+import android.util.Base64;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebView;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import java.io.OutputStream;
+import java.util.Set;
+import java.util.UUID;
 
 public class PrintBridge {
     private final Activity activity;
@@ -54,6 +70,111 @@ public class PrintBridge {
                 pm.print("Mizanik", adapter, new PrintAttributes.Builder().build());
             }
         });
+    }
+
+    private boolean hasBtPerm() {
+        if (Build.VERSION.SDK_INT < 31) return true;
+        return activity.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    /** قائمة أجهزة البلوتوث المقترنة (JSON) */
+    @JavascriptInterface
+    public String btList() {
+        try {
+            JSONObject out = new JSONObject();
+            if (!hasBtPerm()) {
+                activity.requestPermissions(new String[]{Manifest.permission.BLUETOOTH_CONNECT}, 7001);
+                out.put("perm", true);
+                return out.toString();
+            }
+            BluetoothAdapter ad = BluetoothAdapter.getDefaultAdapter();
+            if (ad == null) { out.put("err", "الموبايل مفيهوش بلوتوث"); return out.toString(); }
+            if (!ad.isEnabled()) { out.put("err", "شغّل البلوتوث الأول"); return out.toString(); }
+            JSONArray arr = new JSONArray();
+            Set<BluetoothDevice> bonded = ad.getBondedDevices();
+            for (BluetoothDevice d : bonded) {
+                JSONObject o = new JSONObject();
+                o.put("name", d.getName());
+                o.put("address", d.getAddress());
+                arr.put(o);
+            }
+            out.put("devices", arr);
+            return out.toString();
+        } catch (Exception e) {
+            return "{\\"err\\":\\"" + String.valueOf(e.getMessage()).replace("\\"", "'") + "\\"}";
+        }
+    }
+
+    /** طباعة صور PNG (Base64) على طابعة حرارية ESC/POS عبر البلوتوث */
+    @JavascriptInterface
+    public void btPrint(final String address, final String imgsJson, final int dots) {
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                String err = null;
+                BluetoothSocket sock = null;
+                try {
+                    if (!hasBtPerm()) throw new Exception("صلاحية البلوتوث مش مفعّلة");
+                    BluetoothAdapter ad = BluetoothAdapter.getDefaultAdapter();
+                    if (ad == null || !ad.isEnabled()) throw new Exception("شغّل البلوتوث الأول");
+                    BluetoothDevice dev = ad.getRemoteDevice(address);
+                    ad.cancelDiscovery();
+                    sock = dev.createRfcommSocketToServiceRecord(UUID.fromString("00001101-0000-1000-8000-00805F9B34FB"));
+                    sock.connect();
+                    OutputStream os = sock.getOutputStream();
+                    os.write(new byte[]{0x1B, 0x40});
+                    JSONArray arr = new JSONArray(imgsJson);
+                    for (int i = 0; i < arr.length(); i++) {
+                        byte[] png = Base64.decode(arr.getString(i), Base64.DEFAULT);
+                        Bitmap bmp = BitmapFactory.decodeByteArray(png, 0, png.length);
+                        if (bmp == null) throw new Exception("الصورة مش سليمة");
+                        if (bmp.getWidth() != dots) {
+                            int h = Math.max(1, Math.round(bmp.getHeight() * (dots / (float) bmp.getWidth())));
+                            bmp = Bitmap.createScaledBitmap(bmp, dots, h, true);
+                        }
+                        raster(os, bmp);
+                        os.write(new byte[]{0x1B, 0x64, 4});
+                        os.write(new byte[]{0x1D, 0x56, 0x42, 0x00});
+                        os.flush();
+                    }
+                    Thread.sleep(700);
+                } catch (Exception e) {
+                    err = e.getMessage() == null ? e.toString() : e.getMessage();
+                } finally {
+                    try { if (sock != null) sock.close(); } catch (Exception ignore) {}
+                }
+                final String fe = err;
+                activity.runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        webView.evaluateJavascript("window.__btDone&&window.__btDone(" + (fe == null) + "," + JSONObject.quote(fe == null ? "" : fe) + ")", null);
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private void raster(OutputStream os, Bitmap bmp) throws Exception {
+        int w = bmp.getWidth(), h = bmp.getHeight(), wb = (w + 7) / 8;
+        int[] px = new int[w];
+        int chunk = 128;
+        for (int y0 = 0; y0 < h; y0 += chunk) {
+            int rows = Math.min(chunk, h - y0);
+            byte[] data = new byte[wb * rows];
+            for (int r = 0; r < rows; r++) {
+                bmp.getPixels(px, 0, w, 0, y0 + r, w, 1);
+                for (int x = 0; x < w; x++) {
+                    int c = px[x];
+                    int a = (c >>> 24) & 0xFF;
+                    int lum = (((c >> 16) & 0xFF) * 30 + ((c >> 8) & 0xFF) * 59 + (c & 0xFF) * 11) / 100;
+                    if (a > 0 && lum < 165) data[r * wb + (x >> 3)] |= (byte) (0x80 >> (x & 7));
+                }
+            }
+            os.write(new byte[]{0x1D, 0x76, 0x30, 0x00, (byte) (wb & 0xFF), (byte) (wb >> 8), (byte) (rows & 0xFF), (byte) (rows >> 8)});
+            os.write(data);
+            os.flush();
+            Thread.sleep(40);
+        }
     }
 }
 ''' % pkg)
