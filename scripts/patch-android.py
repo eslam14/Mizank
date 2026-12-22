@@ -38,8 +38,22 @@ import android.app.Activity;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothSocket;
+import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
+import android.content.ContentValues;
 import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.PackageManager;
+import android.hardware.usb.UsbDeviceConnection;
+import android.hardware.usb.UsbManager;
+import android.net.Uri;
+import android.os.Environment;
+import android.provider.MediaStore;
+import com.hoho.android.usbserial.driver.UsbSerialDriver;
+import com.hoho.android.usbserial.driver.UsbSerialPort;
+import com.hoho.android.usbserial.driver.UsbSerialProber;
+import java.util.List;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.os.Build;
@@ -318,6 +332,308 @@ public class PrintBridge {
         }
         os.write("\\r\\nPRINT 1,1\\r\\n".getBytes("US-ASCII"));
     }
+    /* ===== حفظ ومشاركة الملفات ===== */
+    private void fileDone(final boolean ok, final String msg) {
+        activity.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                webView.evaluateJavascript("window.__fileDone&&window.__fileDone(" + ok + "," + JSONObject.quote(msg == null ? "" : msg) + ")", null);
+            }
+        });
+    }
+
+    @JavascriptInterface
+    public void saveFile(final String name, final String mime, final String b64) {
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (Build.VERSION.SDK_INT < 29) throw new Exception("حفظ الملفات محتاج أندرويد 10 أو أحدث");
+                    byte[] data = Base64.decode(b64, Base64.DEFAULT);
+                    ContentValues v = new ContentValues();
+                    v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+                    v.put(MediaStore.MediaColumns.MIME_TYPE, mime);
+                    v.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Mizanik");
+                    Uri uri = activity.getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+                    if (uri == null) throw new Exception("تعذر إنشاء الملف");
+                    OutputStream o = activity.getContentResolver().openOutputStream(uri);
+                    o.write(data);
+                    o.close();
+                    fileDone(true, uri.toString());
+                } catch (Exception e) {
+                    fileDone(false, e.getMessage() == null ? e.toString() : e.getMessage());
+                }
+            }
+        }).start();
+    }
+
+    @JavascriptInterface
+    public void shareFile(final String uri, final String mime) {
+        activity.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Intent i = new Intent(Intent.ACTION_SEND);
+                    i.setType(mime);
+                    i.putExtra(Intent.EXTRA_STREAM, Uri.parse(uri));
+                    i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    activity.startActivity(Intent.createChooser(i, "مشاركة"));
+                } catch (Exception ignore) {}
+            }
+        });
+    }
+
+    @JavascriptInterface
+    public void openFile(final String uri, final String mime) {
+        activity.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Intent i = new Intent(Intent.ACTION_VIEW);
+                    i.setDataAndType(Uri.parse(uri), mime);
+                    i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    activity.startActivity(i);
+                } catch (Exception e) {
+                    fileDone(false, "مفيش تطبيق يفتح الملف ده");
+                }
+            }
+        });
+    }
+
+    /* ===== الإشعارات ===== */
+    @JavascriptInterface
+    public void pushEnable(final boolean on) {
+        activity.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Intent i = new Intent(activity, KeepService.class);
+                    if (on) {
+                        if (Build.VERSION.SDK_INT >= 33 && activity.checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
+                            activity.requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 7002);
+                        }
+                        if (Build.VERSION.SDK_INT >= 26) activity.startForegroundService(i); else activity.startService(i);
+                    } else {
+                        activity.stopService(i);
+                    }
+                } catch (Exception ignore) {}
+            }
+        });
+    }
+
+    @JavascriptInterface
+    public void notify(final String title, final String body) {
+        try {
+            KeepService.alert(activity.getApplicationContext(), title, body);
+        } catch (Exception ignore) {}
+    }
+
+    @JavascriptInterface
+    public void batteryOpt() {
+        activity.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Intent i = new Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+                    i.setData(Uri.parse("package:" + activity.getPackageName()));
+                    activity.startActivity(i);
+                } catch (Exception e) {
+                    try { activity.startActivity(new Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)); } catch (Exception ignore) {}
+                }
+            }
+        });
+    }
+
+    /* ===== ميزان عبر كابل USB (RS232 → USB / OTG) ===== */
+    private UsbSerialPort usbPort;
+    private volatile boolean usbRun = false;
+    private static final String USB_PERM = "com.mizanik.USB_PERMISSION";
+
+    private void usbState(final boolean ok, final String msg) {
+        activity.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                webView.evaluateJavascript("window.__usbState&&window.__usbState(" + ok + "," + JSONObject.quote(msg == null ? "" : msg) + ")", null);
+            }
+        });
+    }
+
+    @JavascriptInterface
+    public void usbOpen(final int baud) {
+        try {
+            final UsbManager m = (UsbManager) activity.getSystemService(Context.USB_SERVICE);
+            List<UsbSerialDriver> ds = UsbSerialProber.getDefaultProber().findAllDrivers(m);
+            if (ds.isEmpty()) { usbState(false, "مفيش جهاز USB متوصل. وصّل كابل الميزان (OTG) وجرّب تاني"); return; }
+            final UsbSerialDriver drv = ds.get(0);
+            if (!m.hasPermission(drv.getDevice())) {
+                BroadcastReceiver r = new BroadcastReceiver() {
+                    @Override
+                    public void onReceive(Context c, Intent i) {
+                        try { activity.unregisterReceiver(this); } catch (Exception ignore) {}
+                        if (i.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) usbStart(drv, baud);
+                        else usbState(false, "لازم توافق على صلاحية USB");
+                    }
+                };
+                IntentFilter f = new IntentFilter(USB_PERM);
+                if (Build.VERSION.SDK_INT >= 33) activity.registerReceiver(r, f, Context.RECEIVER_NOT_EXPORTED);
+                else activity.registerReceiver(r, f);
+                int fl = Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0;
+                Intent pi = new Intent(USB_PERM);
+                pi.setPackage(activity.getPackageName());
+                m.requestPermission(drv.getDevice(), PendingIntent.getBroadcast(activity, 0, pi, fl));
+                return;
+            }
+            usbStart(drv, baud);
+        } catch (Exception e) {
+            usbState(false, e.getMessage() == null ? e.toString() : e.getMessage());
+        }
+    }
+
+    private void usbStart(UsbSerialDriver drv, int baud) {
+        try {
+            usbClose();
+            UsbManager m = (UsbManager) activity.getSystemService(Context.USB_SERVICE);
+            UsbDeviceConnection c = m.openDevice(drv.getDevice());
+            if (c == null) { usbState(false, "تعذر فتح جهاز USB"); return; }
+            final UsbSerialPort p = drv.getPorts().get(0);
+            p.open(c);
+            p.setParameters(baud > 0 ? baud : 9600, 8, UsbSerialPort.STOPBITS_1, UsbSerialPort.PARITY_NONE);
+            usbPort = p;
+            usbRun = true;
+            usbState(true, "");
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    byte[] buf = new byte[1024];
+                    try {
+                        while (usbRun) {
+                            int n = p.read(buf, 500);
+                            if (n > 0) {
+                                final String s = new String(buf, 0, n, "ISO-8859-1");
+                                activity.runOnUiThread(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        webView.evaluateJavascript("window.__usbData&&window.__usbData(" + JSONObject.quote(s) + ")", null);
+                                    }
+                                });
+                            }
+                        }
+                    } catch (Exception e) {
+                        if (usbRun) { usbRun = false; usbState(false, "اتقطع الاتصال بالميزان"); }
+                    }
+                }
+            }).start();
+        } catch (Exception e) {
+            usbState(false, e.getMessage() == null ? e.toString() : e.getMessage());
+        }
+    }
+
+    @JavascriptInterface
+    public void usbClose() {
+        usbRun = false;
+        try { if (usbPort != null) usbPort.close(); } catch (Exception ignore) {}
+        usbPort = null;
+    }
 }
 ''' % pkg).replace('__BUILD__', os.environ.get('GITHUB_RUN_NUMBER','0')))
+open(os.path.join(d,'KeepService.java'),'w',encoding='utf-8').write('''package %s;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.ServiceInfo;
+import android.os.Build;
+import android.os.IBinder;
+import androidx.core.app.NotificationCompat;
+
+public class KeepService extends Service {
+    static void channels(Context c) {
+        if (Build.VERSION.SDK_INT < 26) return;
+        NotificationManager nm = (NotificationManager) c.getSystemService(Context.NOTIFICATION_SERVICE);
+        nm.createNotificationChannel(new NotificationChannel("mz_keep", "تشغيل في الخلفية", NotificationManager.IMPORTANCE_MIN));
+        NotificationChannel a = new NotificationChannel("mz_alerts", "تنبيهات الإدارة", NotificationManager.IMPORTANCE_HIGH);
+        nm.createNotificationChannel(a);
+    }
+
+    static PendingIntent open(Context c) {
+        Intent i = c.getPackageManager().getLaunchIntentForPackage(c.getPackageName());
+        if (i != null) i.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        int fl = Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0;
+        return PendingIntent.getActivity(c, 0, i, fl);
+    }
+
+    static void alert(Context c, String title, String body) {
+        channels(c);
+        Notification n = new NotificationCompat.Builder(c, "mz_alerts")
+                .setSmallIcon(c.getApplicationInfo().icon)
+                .setContentTitle(title)
+                .setContentText(body)
+                .setStyle(new NotificationCompat.BigTextStyle().bigText(body))
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setDefaults(NotificationCompat.DEFAULT_ALL)
+                .setAutoCancel(true)
+                .setContentIntent(open(c))
+                .build();
+        NotificationManager nm = (NotificationManager) c.getSystemService(Context.NOTIFICATION_SERVICE);
+        nm.notify((int) (System.currentTimeMillis() & 0x7fffffff), n);
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        channels(this);
+        Notification n = new NotificationCompat.Builder(this, "mz_keep")
+                .setSmallIcon(getApplicationInfo().icon)
+                .setContentTitle("ميزانك شغال")
+                .setContentText("بيستقبل تنبيهات الإدارة")
+                .setPriority(NotificationCompat.PRIORITY_MIN)
+                .setOngoing(true)
+                .setContentIntent(open(this))
+                .build();
+        if (Build.VERSION.SDK_INT >= 29) startForeground(4101, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+        else startForeground(4101, n);
+        return START_STICKY;
+    }
+
+    @Override
+    public IBinder onBind(Intent intent) { return null; }
+}
+''' % pkg)
+
+# --- manifest: صلاحيات الإشعارات والملفات وUSB + الخدمة ---
+s=open(man,encoding='utf-8').read()
+for perm in ['android.permission.POST_NOTIFICATIONS','android.permission.FOREGROUND_SERVICE','android.permission.FOREGROUND_SERVICE_DATA_SYNC','android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS']:
+    if perm not in s:
+        s=s.replace('<application','<uses-permission android:name="%s" />\n    <application'%perm,1)
+if 'android.hardware.usb.host' not in s:
+    s=s.replace('<application','<uses-feature android:name="android.hardware.usb.host" android:required="false" />\n    <application',1)
+if 'KeepService' not in s:
+    s=s.replace('</application>','<service android:name="%s.KeepService" android:exported="false" android:foregroundServiceType="dataSync" />\n    </application>'%pkg,1)
+open(man,'w',encoding='utf-8').write(s)
+
+# --- gradle: مكتبة USB serial من JitPack ---
+rg='android/build.gradle'
+g=open(rg,encoding='utf-8').read()
+if 'jitpack.io' not in g:
+    g=g.replace('mavenCentral()',"mavenCentral()\n        maven { url 'https://jitpack.io' }")
+    open(rg,'w',encoding='utf-8').write(g)
+if os.path.exists('android/settings.gradle'):
+    st=open('android/settings.gradle',encoding='utf-8').read()
+    if 'dependencyResolutionManagement' in st and 'jitpack.io' not in st:
+        st=st.replace('mavenCentral()',"mavenCentral()\n        maven { url 'https://jitpack.io' }")
+        open('android/settings.gradle','w',encoding='utf-8').write(st)
+ag='android/app/build.gradle'
+a=open(ag,encoding='utf-8').read()
+if 'usb-serial-for-android' not in a:
+    a=a.replace('dependencies {',"dependencies {\n    implementation 'com.github.mik3y:usb-serial-for-android:3.8.1'",1)
+    open(ag,'w',encoding='utf-8').write(a)
+
+# --- MainActivity: خلّي مؤقتات الموقع شغالة والتطبيق في الخلفية (للإشعارات) ---
+m=open(main,encoding='utf-8').read()
+if 'resumeTimers' not in m:
+    m=m.replace('public class MainActivity extends BridgeActivity {','public class MainActivity extends BridgeActivity {\n    @Override\n    public void onPause() {\n        super.onPause();\n        try { if (this.bridge != null && this.bridge.getWebView() != null) this.bridge.getWebView().resumeTimers(); } catch (Exception e) {}\n    }\n',1)
+    open(main,'w',encoding='utf-8').write(m)
 print('patched',main,pkg)
