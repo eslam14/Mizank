@@ -1,0 +1,28 @@
+{
+  "name": "mizanik-desktop",
+  "version": "1.0.0",
+  "description": "ميزانك — نسخة Windows",
+  "main": "main.js",
+  "author": "Eng/Eslam",
+  "private": true,
+  "scripts": { "start": "electron ." },
+  "devDependencies": {
+    "electron": "^33.4.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "app.mizanik.desktop",
+    "productName": "Mizanik",
+    "directories": { "output": "dist" },
+    "files": ["main.js", "icon.png", "offline.html", "package.json"],
+    "win": { "target": [{ "target": "nsis", "arch": ["x64"] }], "icon": "icon.png" },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "perMachine": false,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "artifactName": "Mizanik-Setup.exe"
+    }
+  }
+}
