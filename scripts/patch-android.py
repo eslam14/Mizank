@@ -200,7 +200,11 @@ public class PrintBridge {
 
     /** طباعة صور PNG (Base64) — mode: escpos | escstar | cpcl | tspl */
     @JavascriptInterface
-    public void btPrint2(final String address, final String imgsJson, final int dots, final String mode) {
+    public void btPrint2(final String address, final String imgsJson, final int dots, final String mode) { btPrint3(address, imgsJson, dots, mode, -1); }
+
+    /** tail = مسافة الورق الفاضية بعد الطباعة بالنقاط (-1 = الافتراضي القديم) */
+    @JavascriptInterface
+    public void btPrint3(final String address, final String imgsJson, final int dots, final String mode, final int tail) {
         new Thread(new Runnable() {
             @Override
             public void run() {
@@ -226,11 +230,12 @@ public class PrintBridge {
                         }
                         total += (long) ((bmp.getWidth() + 7) / 8) * bmp.getHeight();
                         if ("escstar".equals(mode)) rasterStar(os, bmp);
-                        else if ("cpcl".equals(mode)) rasterCpcl(os, bmp);
-                        else if ("tspl".equals(mode)) rasterTspl(os, bmp);
+                        else if ("cpcl".equals(mode)) rasterCpcl(os, bmp, tail);
+                        else if ("tspl".equals(mode)) rasterTspl(os, bmp, tail);
                         else raster(os, bmp);
                         if (esc) {
-                            os.write(new byte[]{0x1B, 0x64, 4});
+                            if (tail >= 0) os.write(new byte[]{0x1B, 0x4A, (byte) Math.min(255, tail)});
+                            else os.write(new byte[]{0x1B, 0x64, 4});
                             os.write(new byte[]{0x1D, 0x56, 0x42, 0x00});
                         }
                         os.flush();
@@ -305,9 +310,9 @@ public class PrintBridge {
     }
 
     /** CPCL (طابعات الشحن/الجيب زي Zebra وبعض الصيني) */
-    private void rasterCpcl(OutputStream os, Bitmap bmp) throws Exception {
+    private void rasterCpcl(OutputStream os, Bitmap bmp, int tail) throws Exception {
         int w = bmp.getWidth(), h = bmp.getHeight(), wb = (w + 7) / 8;
-        os.write(("! 0 200 200 " + (h + 40) + " 1\\r\\nPAGE-WIDTH " + w + "\\r\\nCG " + wb + " " + h + " 0 0 ").getBytes("US-ASCII"));
+        os.write(("! 0 200 200 " + (h + (tail >= 0 ? tail : 40)) + " 1\\r\\nPAGE-WIDTH " + w + "\\r\\nCG " + wb + " " + h + " 0 0 ").getBytes("US-ASCII"));
         int chunk = 64;
         for (int y0 = 0; y0 < h; y0 += chunk) {
             int rows = Math.min(chunk, h - y0);
@@ -319,9 +324,9 @@ public class PrintBridge {
     }
 
     /** TSPL (طابعات الليبل والباركود زي TSC/Xprinter/Gprinter) */
-    private void rasterTspl(OutputStream os, Bitmap bmp) throws Exception {
+    private void rasterTspl(OutputStream os, Bitmap bmp, int tail) throws Exception {
         int w = bmp.getWidth(), h = bmp.getHeight(), wb = (w + 7) / 8;
-        int wmm = Math.round(w / 8f), hmm = Math.round(h / 8f) + 2;
+        int wmm = Math.round(w / 8f), hmm = Math.round(h / 8f) + (tail >= 0 ? Math.round(tail / 8f) : 2);
         os.write(("SIZE " + wmm + " mm," + hmm + " mm\\r\\nGAP 0 mm,0 mm\\r\\nDIRECTION 0\\r\\nCLS\\r\\nBITMAP 0,0," + wb + "," + h + ",0,").getBytes("US-ASCII"));
         int chunk = 64;
         for (int y0 = 0; y0 < h; y0 += chunk) {
