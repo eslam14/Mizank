@@ -2,7 +2,7 @@ const { app, BrowserWindow, Menu, shell, dialog } = require('electron');
 const path = require('path');
 const fs = require('fs');
 
-const SITE = 'https://mizank.it-plus.site/';
+const SITE = 'https://aboessa.cc/';
 app.setAppUserModelId('app.mizanik.desktop');
 
 const cfgFile = path.join(app.getPath('userData'), 'config.json');
