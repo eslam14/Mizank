@@ -1,5 +1,7 @@
 const { app, BrowserWindow, Menu, shell, dialog } = require('electron');
 const path = require('path');
+const crypto = require('crypto');
+const { spawn, execFileSync } = require('child_process');
 const fs = require('fs');
 
 const SITE = 'https://aboessa.cc/';
@@ -13,6 +15,43 @@ const saveCfg = (o) => { try { fs.mkdirSync(path.dirname(cfgFile), { recursive: 
 if (cfg().direct) app.commandLine.appendSwitch('kiosk-printing');
 
 if (!app.requestSingleInstanceLock()) { app.quit(); }
+
+
+// وسيط الكاميرات والنسخ الاحتياطي (PowerShell) — بيتنسخ جنب بيانات البرنامج ويشتغل مخفي مع البرنامج ومع ويندوز
+function startHelper() {
+  if (process.platform !== 'win32') return;
+  try {
+    const src = app.isPackaged ? path.join(process.resourcesPath, 'helper') : path.join(__dirname, 'helper');
+    const dst = path.join(app.getPath('userData'), 'Cameras');
+    fs.mkdirSync(dst, { recursive: true });
+    let h = crypto.createHash('sha1');
+    for (const f of fs.readdirSync(src).sort()) {
+      h.update(fs.readFileSync(path.join(src, f)));
+    }
+    const ver = h.digest('hex');
+    const changed = cfg().helperVer !== ver;
+    if (changed) {
+      // وقف النسخة القديمة من الوسيط عشان تتحمّل الجديدة
+      try {
+        execFileSync('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command',
+          "Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match 'CameraHelper|Relay\\.ps1' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"],
+          { windowsHide: true, timeout: 15000 });
+      } catch (e) {}
+      for (const f of fs.readdirSync(src)) { try { fs.copyFileSync(path.join(src, f), path.join(dst, f)); } catch (e) {} }
+      saveCfg({ helperVer: ver });
+    }
+    const vbs = path.join(dst, 'Start-Hidden.vbs');
+    spawn('wscript.exe', [vbs], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+    if (!cfg().startupLink) {
+      const lnk = path.join(app.getPath('appData'), 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup', 'Mizanik Cameras.lnk');
+      const ok = shell.writeShortcutLink(lnk, 'create', {
+        target: path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'wscript.exe'),
+        args: '"' + vbs + '"', cwd: dst, description: 'Mizanik camera + backup helper'
+      });
+      if (ok) saveCfg({ startupLink: true });
+    }
+  } catch (e) {}
+}
 
 let win = null;
 
@@ -79,5 +118,5 @@ function build() {
 }
 
 app.on('second-instance', () => { if (win) { if (win.isMinimized()) win.restore(); win.focus(); } });
-app.whenReady().then(build);
+app.whenReady().then(() => { startHelper(); build(); });
 app.on('window-all-closed', () => app.quit());
