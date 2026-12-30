@@ -205,6 +205,8 @@ YML
   echo "> Building photo service (1-2 minutes)..."
   (cd "$MZ" && $D compose build photos 2>&1 | tail -3) || { echo "Build failed."; $S cp -a "$MZ/Caddyfile.bak-photos" "$MZ/Caddyfile"; $S cp -a "$MZ/docker-compose.yml.bak-photos" "$MZ/docker-compose.yml"; exit 1; }
   (cd "$MZ" && $D compose up -d 2>&1 | tail -4)
+  echo "> Reloading Caddy..."
+  $D exec mizank-caddy caddy reload --config /etc/caddy/Caddyfile --force >/dev/null 2>&1 || $D restart mizank-caddy >/dev/null
   ok=0
   for i in $(seq 1 20); do
     code=$(curl -sS -o /dev/null -w '%{http_code}' --resolve "$DOMAIN:443:127.0.0.1" "https://$DOMAIN/photos/health" 2>/dev/null || true)
@@ -218,7 +220,7 @@ YML
     echo "FAILED (health=$code site=$site). Restoring previous config..."
     $S cp -a "$MZ/Caddyfile.bak-photos" "$MZ/Caddyfile"; $S cp -a "$MZ/docker-compose.yml.bak-photos" "$MZ/docker-compose.yml"
     (cd "$MZ" && $D compose up -d --remove-orphans 2>&1 | tail -3) || true
-    $D logs --tail 15 mizank-photos 2>&1 || true
+    $D exec mizank-caddy caddy reload --config /etc/caddy/Caddyfile --force >/dev/null 2>&1 || $D restart mizank-caddy >/dev/null 2>&1 || true
     exit 1
   fi
   ;;
